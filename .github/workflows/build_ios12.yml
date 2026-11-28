@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,14 +18,12 @@ jobs:
         run: |
           brew install make coreutils libpng pkg-config arm-none-eabi-gcc
 
-      - name: Build SDL2 2.28.5 static library for iOS 12 (arm64)
+      - name: Build SDL2 static library for iOS 12 (arm64)
         run: |
-          curl -L https://github.com -o SDL2.tar.gz
-          tar -xzf SDL2.tar.gz
           mkdir -p ../ioslib/include/SDL2 ../ioslib/lib
-          cp -r SDL2-2.28.5/include/* ../ioslib/include/SDL2/
-          cp -r SDL2-2.28.5/include/* ../ioslib/include/
-          xcodebuild -project SDL2-2.28.5/Xcode/SDL/SDL.xcodeproj \
+          cp -r android/SDL2/include/* ../ioslib/include/SDL2/
+          cp -r android/SDL2/include/* ../ioslib/include/
+          xcodebuild -project android/SDL2/Xcode/SDL/SDL.xcodeproj \
             -target "Static Library-iOS" \
             -configuration Release \
             -sdk iphoneos \
@@ -35,7 +33,9 @@ jobs:
             BUILD_DIR=$PWD/sdl_build
           cp sdl_build/Release-iphoneos/libSDL2.a ../ioslib/lib/
 
-      - name: Prepare FireRed assets (no ROM needed)
+
+
+     - name: Prepare FireRed assets (no ROM needed)
         run: |
           python3 tools/dualscreen/prepare_android.py --jobs 4
 
