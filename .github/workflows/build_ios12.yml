@@ -123,7 +123,7 @@ jobs:
           # 1. Generar special_ids.inc
           awk '/^[[:space:]]+def_special[[:space:]]/ { printf ".set SPECIAL_%s, %d\n", $2, id++ }' data/specials.inc > build_ios/generated/special_ids.inc
 
-          # 2. Ensamblar datos y canciones ELF -> Mach-O ARM64 con etiquetas reales
+          # 2. Ensamblar datos y canciones ELF -> Mach-O ARM64
           for sfile in data/*.s sound/songs/*.s sound/songs/midi/*.s; do
             [ -f "$sfile" ] || continue
             base=$(echo "$sfile" | tr '/' '_')
@@ -143,38 +143,51 @@ jobs:
             fi
 
             arm-none-eabi-objcopy -O binary -j .rodata "$elf_o" "$bin_f" 2>/dev/null || touch "$bin_f"
-            python3 - "$elf_o" "$bin_f" << 'PYEOF' | clang -arch arm64 -mios-version-min=12.0 -c -x assembler - -o "$mach_o"
-          import subprocess, sys, os
+            ELF_O="$elf_o" BIN_F="$bin_f" python3 - << 'PYEOF' | clang -arch arm64 -mios-version-min=12.0 -c -x assembler - -o "$mach_o"
+          import subprocess, os
 
-          elf_o, bin_f = sys.argv[1], sys.argv[2]
+          elf_o = os.environ["ELF_O"]
+          bin_f = os.environ["BIN_F"]
           data = open(bin_f, "rb").read() if os.path.exists(bin_f) else b""
           out = subprocess.check_output(["arm-none-eabi-nm", "-n", "--defined-only", elf_o]).decode()
 
           syms = []
           for line in out.splitlines():
               parts = line.split()
-              if len(parts) == 3 and parts[1] in ("R", "r", "D", "d"):
-                  syms.append((int(parts[0], 16), parts[2]))
+              if len(parts) == 3:
+                  addr, kind, name = parts
+                  if kind in ("R", "r", "D", "d"):
+                      syms.append((int(addr, 16), name))
 
-          syms.sort(key=lambda x: x[0])
+          syms.sort(key=lambda x: x)
+
+          def emit_bytes(start, end):
+              row = []
+              for idx in range(start, end):
+                  row.append(str(data[idx]))
+                  if len(row) == 32:
+                      print(".byte " + ",".join(row))
+                      row = []
+              if row:
+                  print(".byte " + ",".join(row))
 
           print(".section __DATA,__data")
           print(".p2align 4")
           pos = 0
           for off, name in syms:
-              if off > pos and pos < len(data):
-                  chunk = data[pos:min(off, len(data))]
-                  print(".byte " + ",".join(str(b) for b in chunk))
-                  pos = min(off, len(data))
-              while pos < off:
-                  print(".byte 0")
-                  pos += 1
+              if off > pos:
+                  if pos < len(data):
+                      end = min(off, len(data))
+                      emit_bytes(pos, end)
+                      pos = end
+                  if pos < off:
+                      print(f".zero {off - pos}")
+                      pos = off
               print(f".globl _{name}")
               print(f"_{name}:")
 
           if pos < len(data):
-              chunk = data[pos:]
-              print(".byte " + ",".join(str(b) for b in chunk))
+              emit_bytes(pos, len(data))
           print(".p2align 4")
           PYEOF
           done
@@ -202,9 +215,3 @@ jobs:
 
       - name: Package IPA for iPad mini 2 (iOS 12)
         run: |
-          mkdir -p build_ios/Payload/pokefirered.app
-          cp build_ios/pokefirered build_ios/Payload/pokefirered.app/pokefirered
-
-          cat << 'EOF' > build_ios/Payload/pokefirered.app/Info.plist
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://apple.com">
