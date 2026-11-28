@@ -37,19 +37,18 @@ jobs:
         run: |
           python3 tools/dualscreen/prepare_android.py --jobs 4
 
-      - name: Patch platform layer for iOS 12
+      - name: Patch platform and Darwin Mach-O compatibility for iOS 12
         run: |
           python3 - << 'EOF'
+          # --- Parche 1: src/platform/sdl2.c ---
           with open("src/platform/sdl2.c", "r") as f:
               code = f.read()
 
-          # 1. Definir gVoxelModeEnabled en iOS para evitar error de compilacion
           code = code.replace(
               "#if defined(NATIVE_LINUX) || defined(__ANDROID__)\n#define VOXEL_CAPABLE 1\n#include \"voxel/voxel_renderer.h\"\nbool gVoxelModeEnabled = false;\n#endif",
               "#if defined(NATIVE_LINUX) || defined(__ANDROID__)\n#define VOXEL_CAPABLE 1\n#include \"voxel/voxel_renderer.h\"\nbool gVoxelModeEnabled = false;\n#elif defined(__APPLE__)\nbool gVoxelModeEnabled = false;\n#endif"
           )
 
-          # 2. Habilitar controles tactiles de SDL2 en iOS
           code = code.replace(
               "#ifdef __ANDROID__\nstatic void HandleTouchEvent",
               "#if defined(__ANDROID__) || defined(__APPLE__)\nstatic void HandleTouchEvent"
@@ -59,7 +58,6 @@ jobs:
               "#if defined(__ANDROID__) || defined(__APPLE__)\n    SDL_SetHint(SDL_HINT_ORIENTATIONS"
           )
 
-          # 3. Guardar partida (pokefirered.sav) en Documents de iOS
           ios_save_patch = """#ifdef __APPLE__
               char *prefPath = SDL_GetPrefPath("pokefirered", "pokefirered");
               if (prefPath != NULL) {
@@ -73,6 +71,31 @@ jobs:
 
           with open("src/platform/sdl2.c", "w") as f:
               f.write(code)
+
+          # --- Parche 2: Secciones ELF a Mach-O en todo src/ e include/ ---
+          import glob
+          for path in glob.glob("src/**/*.c", recursive=True) + glob.glob("include/**/*.h", recursive=True):
+              with open(path, "r", errors="ignore") as f:
+                  txt = f.read()
+              if '.text.consts' in txt or '.rodata' in txt:
+                  txt = txt.replace('section(".text.consts")', 'section("__TEXT,__const")')
+                  txt = txt.replace('section(".rodata")', 'section("__TEXT,__const")')
+                  with open(path, "w") as f:
+                      f.write(txt)
+
+          # --- Parche 3: Eliminar __attribute__((alias(...))) en src/pokemon.c ---
+          with open("src/pokemon.c", "r") as f:
+              poke = f.read()
+          poke = poke.replace(
+              'u32 GetMonData2(struct Pokemon *mon, s32 field) __attribute__((alias("GetMonData3")));',
+              'u32 GetMonData2(struct Pokemon *mon, s32 field) { return GetMonData3(mon, field); }'
+          )
+          poke = poke.replace(
+              'u32 GetBoxMonData2(struct BoxPokemon *boxMon, s32 field) __attribute__((alias("GetBoxMonData3")));',
+              'u32 GetBoxMonData2(struct BoxPokemon *boxMon, s32 field) { return GetBoxMonData3(boxMon, field); }'
+          )
+          with open("src/pokemon.c", "w") as f:
+              f.write(poke)
           EOF
 
       - name: Compile FireRed Native for iOS 12 (arm64)
@@ -84,7 +107,7 @@ jobs:
           # 1. Generar special_ids.inc
           awk '/^[[:space:]]+def_special[[:space:]]/ { printf ".set SPECIAL_%s, %d\n", $2, id++ }' data/specials.inc > build_ios/generated/special_ids.inc
 
-          # 2. Ensamblar datos y canciones ELF -> Mach-O ARM64
+          # 2. Ensamblar datos y canciones ELF -> Mach-O ARM64 alineado a 4 bytes
           for sfile in data/*.s sound/songs/*.s sound/songs/midi/*.s; do
             [ -f "$sfile" ] || continue
             base=$(echo "$sfile" | tr '/' '_')
@@ -106,6 +129,7 @@ jobs:
             arm-none-eabi-objcopy -O binary -j .rodata "$elf_o" "$bin_f" 2>/dev/null || touch "$bin_f"
             {
               echo '.section __DATA,__data'
+              echo '.p2align 2'
               arm-none-eabi-nm -n --defined-only "$elf_o" | awk '$2=="R" || $2=="r" || $2=="D" || $2=="d" {
                 printf ".globl _%s\n.set _%s, _base_%s + 0x%s\n", $3, $3, ENVIRON["base_id"], $1
               }' base_id="${base//./_}"
@@ -170,18 +194,3 @@ jobs:
             <key>UISupportedInterfaceOrientations~ipad</key>
             <array>
               <string>UIInterfaceOrientationLandscapeLeft</string>
-              <string>UIInterfaceOrientationLandscapeRight</string>
-            </array>
-          </dict>
-          </plist>
-          EOF
-
-          printf '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://apple.com"><plist version="1.0"><dict/></plist>' > /tmp/entitlements.plist
-          codesign -f -s "-" --entitlements /tmp/entitlements.plist build_ios/Payload/pokefirered.app
-          cd build_ios && zip -r -q pokefirered_iOS12.ipa Payload
-
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: pokefirered-ios12
-          path: build_ios/pokefirered_iOS12.ipa
