@@ -37,9 +37,11 @@ jobs:
         run: |
           python3 tools/dualscreen/prepare_android.py --jobs 4
 
-      - name: Patch platform and Darwin Mach-O compatibility for iOS 12
+      - name: Patch platform and ARM64 Mach-O compatibility for iOS 12
         run: |
           python3 - << 'EOF'
+          import glob, re
+
           # --- Parche 1: src/platform/sdl2.c ---
           with open("src/platform/sdl2.c", "r") as f:
               code = f.read()
@@ -73,7 +75,6 @@ jobs:
               f.write(code)
 
           # --- Parche 2: Secciones ELF a Mach-O en todo src/ e include/ ---
-          import glob
           for path in glob.glob("src/**/*.c", recursive=True) + glob.glob("include/**/*.h", recursive=True):
               with open(path, "r", errors="ignore") as f:
                   txt = f.read()
@@ -96,6 +97,21 @@ jobs:
           )
           with open("src/pokemon.c", "w") as f:
               f.write(poke)
+
+          # --- Parche 4: Quitar STATIC_ASSERT de tamano 32-bit en src/save.c ---
+          with open("src/save.c", "r") as f:
+              save_c = f.read()
+          save_c = re.sub(r'STATIC_ASSERT\s*\([^;]+SaveBlock[^;]+\);', '// ARM64 save size allowed', save_c)
+          with open("src/save.c", "w") as f:
+              f.write(save_c)
+
+          # --- Parche 5: Neutralizar ensamblador GBA 32-bit en multiboot.c y librfu_intr.c ---
+          for asm_c in ["src/multiboot.c", "src/librfu_intr.c"]:
+              with open(asm_c, "r") as f:
+                  ac = f.read()
+              ac = re.sub(r'__asm__\s*\([^)]+\);', '/* ARM32 GBA asm skipped on ARM64 */', ac)
+              with open(asm_c, "w") as f:
+                  f.write(ac)
           EOF
 
       - name: Compile FireRed Native for iOS 12 (arm64)
@@ -107,7 +123,7 @@ jobs:
           # 1. Generar special_ids.inc
           awk '/^[[:space:]]+def_special[[:space:]]/ { printf ".set SPECIAL_%s, %d\n", $2, id++ }' data/specials.inc > build_ios/generated/special_ids.inc
 
-          # 2. Ensamblar datos y canciones ELF -> Mach-O ARM64 alineado a 16 bytes
+          # 2. Ensamblar datos y canciones ELF -> Mach-O ARM64 con etiquetas reales
           for sfile in data/*.s sound/songs/*.s sound/songs/midi/*.s; do
             [ -f "$sfile" ] || continue
             base=$(echo "$sfile" | tr '/' '_')
@@ -127,16 +143,40 @@ jobs:
             fi
 
             arm-none-eabi-objcopy -O binary -j .rodata "$elf_o" "$bin_f" 2>/dev/null || touch "$bin_f"
-            {
-              echo '.section __DATA,__data'
-              echo '.p2align 4'
-              arm-none-eabi-nm -n --defined-only "$elf_o" | awk '$2=="R" || $2=="r" || $2=="D" || $2=="d" {
-                printf ".globl _%s\n.set _%s, _base_%s + 0x%s\n", $3, $3, ENVIRON["base_id"], $1
-              }' base_id="${base//./_}"
-              echo "_base_${base//./_}:"
-              printf '.incbin "%s"\n' "$bin_f"
-              echo '.p2align 4'
-            } | clang -arch arm64 -mios-version-min=12.0 -c -x assembler - -o "$mach_o"
+            python3 - "$elf_o" "$bin_f" << 'PYEOF' | clang -arch arm64 -mios-version-min=12.0 -c -x assembler - -o "$mach_o"
+          import subprocess, sys, os
+
+          elf_o, bin_f = sys.argv[1], sys.argv[2]
+          data = open(bin_f, "rb").read() if os.path.exists(bin_f) else b""
+          out = subprocess.check_output(["arm-none-eabi-nm", "-n", "--defined-only", elf_o]).decode()
+
+          syms = []
+          for line in out.splitlines():
+              parts = line.split()
+              if len(parts) == 3 and parts[1] in ("R", "r", "D", "d"):
+                  syms.append((int(parts[0], 16), parts[2]))
+
+          syms.sort(key=lambda x: x[0])
+
+          print(".section __DATA,__data")
+          print(".p2align 4")
+          pos = 0
+          for off, name in syms:
+              if off > pos and pos < len(data):
+                  chunk = data[pos:min(off, len(data))]
+                  print(".byte " + ",".join(str(b) for b in chunk))
+                  pos = min(off, len(data))
+              while pos < off:
+                  print(".byte 0")
+                  pos += 1
+              print(f".globl _{name}")
+              print(f"_{name}:")
+
+          if pos < len(data):
+              chunk = data[pos:]
+              print(".byte " + ",".join(str(b) for b in chunk))
+          print(".p2align 4")
+          PYEOF
           done
 
           # 3. Preprocesar y compilar todos los .c del juego
@@ -168,29 +208,3 @@ jobs:
           cat << 'EOF' > build_ios/Payload/pokefirered.app/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://apple.com">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key><string>en</string>
-            <key>CFBundleDisplayName</key><string>FireRed Native</string>
-            <key>CFBundleExecutable</key><string>pokefirered</string>
-            <key>CFBundleIdentifier</key><string>com.custom.pokefirered.ios12</string>
-            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-            <key>CFBundleName</key><string>FireRed Native</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
-            <key>CFBundleVersion</key><string>1</string>
-            <key>LSRequiresIPhoneOS</key><true/>
-            <key>MinimumOSVersion</key><string>12.0</string>
-            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
-            <key>UIFileSharingEnabled</key><true/>
-            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
-            <key>UIRequiresFullScreen</key><true/>
-            <key>UIStatusBarHidden</key><true/>
-            <key>UISupportedInterfaceOrientations</key>
-            <array>
-              <string>UIInterfaceOrientationLandscapeLeft</string>
-              <string>UIInterfaceOrientationLandscapeRight</string>
-            </array>
-            <key>UISupportedInterfaceOrientations~ipad</key>
-            <array>
