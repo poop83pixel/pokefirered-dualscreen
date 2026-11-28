@@ -1,0 +1,189 @@
+name: Build FireRed Native iOS 12
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          brew install make coreutils libpng pkg-config arm-none-eabi-gcc
+
+      - name: Build SDL2 2.28.5 static library for iOS 12 (arm64)
+        run: |
+          curl -L https://github.com -o SDL2.tar.gz
+          tar -xzf SDL2.tar.gz
+          mkdir -p ../ioslib/include/SDL2 ../ioslib/lib
+          cp -r SDL2-2.28.5/include/* ../ioslib/include/SDL2/
+          cp -r SDL2-2.28.5/include/* ../ioslib/include/
+          xcodebuild -project SDL2-2.28.5/Xcode/SDL/SDL.xcodeproj \
+            -target "Static Library-iOS" \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            IPHONEOS_DEPLOYMENT_TARGET=12.0 \
+            ONLY_ACTIVE_ARCH=NO \
+            BUILD_DIR=$PWD/sdl_build
+          cp sdl_build/Release-iphoneos/libSDL2.a ../ioslib/lib/
+
+      - name: Prepare FireRed assets (no ROM needed)
+        run: |
+          python3 tools/dualscreen/prepare_android.py --jobs 4
+
+      - name: Patch platform layer for iOS 12
+        run: |
+          python3 - << 'EOF'
+          with open("src/platform/sdl2.c", "r") as f:
+              code = f.read()
+
+          # 1. Definir gVoxelModeEnabled en iOS para evitar error de compilacion
+          code = code.replace(
+              "#if defined(NATIVE_LINUX) || defined(__ANDROID__)\n#define VOXEL_CAPABLE 1\n#include \"voxel/voxel_renderer.h\"\nbool gVoxelModeEnabled = false;\n#endif",
+              "#if defined(NATIVE_LINUX) || defined(__ANDROID__)\n#define VOXEL_CAPABLE 1\n#include \"voxel/voxel_renderer.h\"\nbool gVoxelModeEnabled = false;\n#elif defined(__APPLE__)\nbool gVoxelModeEnabled = false;\n#endif"
+          )
+
+          # 2. Habilitar controles tactiles de SDL2 en iOS
+          code = code.replace(
+              "#ifdef __ANDROID__\nstatic void HandleTouchEvent",
+              "#if defined(__ANDROID__) || defined(__APPLE__)\nstatic void HandleTouchEvent"
+          )
+          code = code.replace(
+              "#ifdef __ANDROID__\n    SDL_SetHint(SDL_HINT_ORIENTATIONS",
+              "#if defined(__ANDROID__) || defined(__APPLE__)\n    SDL_SetHint(SDL_HINT_ORIENTATIONS"
+          )
+
+          # 3. Guardar partida (pokefirered.sav) en Documents de iOS
+          ios_save_patch = """#ifdef __APPLE__
+              char *prefPath = SDL_GetPrefPath("pokefirered", "pokefirered");
+              if (prefPath != NULL) {
+                  SDL_snprintf(sSavePath, sizeof(sSavePath), "%spokefirered.sav", prefPath);
+                  SDL_snprintf(sConfigPath, sizeof(sConfigPath), "%spokefirered.cfg", prefPath);
+                  SDL_free(prefPath);
+              }
+          #endif
+              ReadSaveFile(sSavePath);"""
+          code = code.replace("    ReadSaveFile(sSavePath);", ios_save_patch, 1)
+
+          with open("src/platform/sdl2.c", "w") as f:
+              f.write(code)
+          EOF
+
+      - name: Compile FireRed Native for iOS 12 (arm64)
+        run: |
+          mkdir -p build_ios/generated build_ios/obj
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC="clang -arch arm64 -mios-version-min=12.0 -isysroot $SDK_PATH -O2 -std=gnu99 -fno-builtin -Wno-implicit-function-declaration -Wno-int-conversion -iquote include -iquote gflib -I. -Isound -I../ioslib/include -DNONMATCHING -DPORTABLE -DPLATFORM_SDL2 -DRENDERER_EASY_DRAW -DFIRERED=1 -DREVISION=1 -DENGLISH=1 -DMODERN=1 -DUBFIX"
+
+          # 1. Generar special_ids.inc
+          awk '/^[[:space:]]+def_special[[:space:]]/ { printf ".set SPECIAL_%s, %d\n", $2, id++ }' data/specials.inc > build_ios/generated/special_ids.inc
+
+          # 2. Ensamblar datos y canciones ELF -> Mach-O ARM64
+          for sfile in data/*.s sound/songs/*.s sound/songs/midi/*.s; do
+            [ -f "$sfile" ] || continue
+            base=$(echo "$sfile" | tr '/' '_')
+            elf_o="build_ios/generated/${base}.elf.o"
+            bin_f="build_ios/generated/${base}.bin"
+            mach_o="build_ios/obj/${base}.o"
+
+            if [[ "$sfile" == sound/songs/* ]]; then
+              sed -e 's/\.4byte/\.word/g;s/\.2byte/\.short/g' "$sfile" > "build_ios/generated/${base}.s"
+              arm-none-eabi-as -march=armv7-a -Isound -o "$elf_o" "build_ios/generated/${base}.s"
+            else
+              {
+                printf ".include \"build_ios/generated/special_ids.inc\"\n"
+                ./tools/preproc/preproc "$sfile" charmap.txt | clang -E -x c -Iinclude -DPORTABLE -DUBFIX - | ./tools/preproc/preproc -ie "$sfile" charmap.txt
+              } > "build_ios/generated/${base}.s"
+              arm-none-eabi-as -march=armv7-a --defsym FIRERED=1 --defsym REVISION=1 --defsym ENGLISH=1 --defsym MODERN=1 -I. -Isound -o "$elf_o" "build_ios/generated/${base}.s"
+            fi
+
+            arm-none-eabi-objcopy -O binary -j .rodata "$elf_o" "$bin_f" 2>/dev/null || touch "$bin_f"
+            {
+              echo '.section __DATA,__data'
+              arm-none-eabi-nm -n --defined-only "$elf_o" | awk '$2=="R" || $2=="r" || $2=="D" || $2=="d" {
+                printf ".globl _%s\n.set _%s, _base_%s + 0x%s\n", $3, $3, ENVIRON["base_id"], $1
+              }' base_id="${base//./_}"
+              echo "_base_${base//./_}:"
+              printf '.incbin "%s"\n' "$bin_f"
+            } | clang -arch arm64 -mios-version-min=12.0 -c -x assembler - -o "$mach_o"
+          done
+
+          # 3. Preprocesar y compilar todos los .c del juego
+          find src gflib -name "*.c" ! -name "*.inc.c" ! -path "src/platform/voxel/*" > build_ios/c_files.txt
+          cat build_ios/c_files.txt | xargs -P 4 -I {} bash -c '
+            src="$1"
+            out_c="build_ios/generated/${src}"
+            out_o="build_ios/obj/$(echo "$src" | tr "/" "_").o"
+            mkdir -p "$(dirname "$out_c")"
+            '"$CC"' -E "$src" -o "${out_c}.i"
+            ./tools/preproc/preproc "${out_c}.i" charmap.txt > "$out_c"
+            '"$CC"' -c "$out_c" -o "$out_o"
+          ' _ {}
+
+          # 4. Enlazar binario final ARM64 con SDL2 y frameworks de iOS 12
+          clang -arch arm64 -mios-version-min=12.0 -isysroot "$SDK_PATH" -fobjc-weak \
+            build_ios/obj/*.o ../ioslib/lib/libSDL2.a \
+            -framework Foundation -framework UIKit -framework CoreGraphics \
+            -framework QuartzCore -framework OpenGLES -framework AudioToolbox \
+            -framework CoreAudio -framework AVFoundation -framework CoreMotion \
+            -framework GameController -weak_framework CoreHaptics \
+            -lm -liconv -o build_ios/pokefirered
+
+      - name: Package IPA for iPad mini 2 (iOS 12)
+        run: |
+          mkdir -p build_ios/Payload/pokefirered.app
+          cp build_ios/pokefirered build_ios/Payload/pokefirered.app/pokefirered
+
+          cat << 'EOF' > build_ios/Payload/pokefirered.app/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://apple.com">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>FireRed Native</string>
+            <key>CFBundleExecutable</key><string>pokefirered</string>
+            <key>CFBundleIdentifier</key><string>com.custom.pokefirered.ios12</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>FireRed Native</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>MinimumOSVersion</key><string>12.0</string>
+            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+            <key>UIFileSharingEnabled</key><true/>
+            <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+            <key>UIRequiresFullScreen</key><true/>
+            <key>UIStatusBarHidden</key><true/>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+            <key>UISupportedInterfaceOrientations~ipad</key>
+            <array>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          printf '<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://apple.com"><plist version="1.0"><dict/></plist>' > /tmp/entitlements.plist
+          codesign -f -s "-" --entitlements /tmp/entitlements.plist build_ios/Payload/pokefirered.app
+          cd build_ios && zip -r -q pokefirered_iOS12.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokefirered-ios12
+          path: build_ios/pokefirered_iOS12.ipa
