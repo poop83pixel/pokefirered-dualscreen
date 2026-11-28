@@ -199,8 +199,9 @@ jobs:
 
           # 3. Preprocesar y compilar todos los .c del juego
           find src -name "*.c" ! -name "*.inc.c" ! -path "src/platform/voxel/*" > build_ios/c_files.txt
-          cat build_ios/c_files.txt | xargs -P 4 -I {} bash -c '
+          cat build_ios/c_files.txt | xargs -P 1 -I {} bash -c '
             src="$1"
+            echo ">>> COMPILANDO: $src"
             out_c="build_ios/generated/${src}"
             out_o="build_ios/obj/$(echo "$src" | tr "/" "_").o"
             mkdir -p "$(dirname "$out_c")"
