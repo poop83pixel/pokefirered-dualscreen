@@ -33,8 +33,6 @@ jobs:
             BUILD_DIR=$PWD/sdl_build
           cp sdl_build/Release-iphoneos/libSDL2.a ../ioslib/lib/
 
-
-
       - name: Prepare FireRed assets (no ROM needed)
         run: |
           python3 tools/dualscreen/prepare_android.py --jobs 4
@@ -81,7 +79,7 @@ jobs:
         run: |
           mkdir -p build_ios/generated build_ios/obj
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          CC="clang -arch arm64 -mios-version-min=12.0 -isysroot $SDK_PATH -O2 -std=gnu99 -fno-builtin -Wno-implicit-function-declaration -Wno-int-conversion -iquote include -iquote gflib -I. -Isound -I../ioslib/include -DNONMATCHING -DPORTABLE -DPLATFORM_SDL2 -DRENDERER_EASY_DRAW -DFIRERED=1 -DREVISION=1 -DENGLISH=1 -DMODERN=1 -DUBFIX"
+          CC="clang -arch arm64 -mios-version-min=12.0 -isysroot $SDK_PATH -O2 -std=gnu99 -fno-builtin -Wno-implicit-function-declaration -Wno-int-conversion -iquote include -I. -Isound -I../ioslib/include -DNONMATCHING -DPORTABLE -DPLATFORM_SDL2 -DRENDERER_EASY_DRAW -DFIRERED=1 -DREVISION=1 -DENGLISH=1 -DMODERN=1 -DUBFIX"
 
           # 1. Generar special_ids.inc
           awk '/^[[:space:]]+def_special[[:space:]]/ { printf ".set SPECIAL_%s, %d\n", $2, id++ }' data/specials.inc > build_ios/generated/special_ids.inc
@@ -117,7 +115,7 @@ jobs:
           done
 
           # 3. Preprocesar y compilar todos los .c del juego
-          find src gflib -name "*.c" ! -name "*.inc.c" ! -path "src/platform/voxel/*" > build_ios/c_files.txt
+          find src -name "*.c" ! -name "*.inc.c" ! -path "src/platform/voxel/*" > build_ios/c_files.txt
           cat build_ios/c_files.txt | xargs -P 4 -I {} bash -c '
             src="$1"
             out_c="build_ios/generated/${src}"
