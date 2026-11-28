@@ -55,7 +55,7 @@ jobs:
               print(f"OK parche aplicado: {label}")
               return code.replace(old, new) if not count else code.replace(old, new, count)
 
-          def strip_asm(code):
+          def strip_asm(code, cond=None):
               """Elimina sentencias asm(...)/__asm__(...) con parentesis balanceados."""
               pat = re.compile(r'\b(__asm__|__asm|asm)\b\s*(volatile\s*|__volatile__\s*)?\(')
               out, i = [], 0
@@ -85,7 +85,11 @@ jobs:
                       j += 1
                   if j < len(code) and code[j] == ';':
                       j += 1
-                  out.append('/* ARM32 GBA asm skipped on ARM64 */')
+                  body = code[m.start():j]
+                  if cond is not None and not cond.search(body):
+                      out.append(body)
+                  else:
+                      out.append('/* ARM32 GBA asm skipped on ARM64 */')
                   i = j
               return ''.join(out)
 
@@ -156,12 +160,26 @@ jobs:
               f.write(save_c)
 
           # --- Parche 5: Neutralizar ensamblador GBA 32-bit (parentesis balanceados) ---
-          for asm_c in ["src/multiboot.c", "src/librfu_intr.c"]:
+          for asm_c in ["src/multiboot.c", "src/librfu_intr.c", "src/isagbprn.c"]:
               with open(asm_c, "r") as f:
                   ac = f.read()
               ac = strip_asm(ac)
               with open(asm_c, "w") as f:
                   f.write(ac)
+
+          # --- Parche 6: quitar asm(...) que emite datos crudos (.hword/.short/...) en el resto de src/ ---
+          # Esos bytes sueltos desalinean el codigo ARM64 ("fixup not sufficiently aligned").
+          raw_data_asm = re.compile(r'\.(hword|short|2byte|word|4byte|byte|inst)\b|0xEFFF', re.I)
+          for path in glob.glob("src/**/*.c", recursive=True):
+              if path.startswith("src/platform/"):
+                  continue
+              with open(path, "r", errors="ignore") as f:
+                  txt = f.read()
+              new = strip_asm(txt, cond=raw_data_asm)
+              if new != txt:
+                  print(f"OK asm con datos crudos eliminado en {path}")
+                  with open(path, "w") as f:
+                      f.write(new)
           EOF
 
       - name: Compile FireRed Native for iOS 12 (arm64)
