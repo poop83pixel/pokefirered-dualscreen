@@ -35,7 +35,7 @@ jobs:
 
 
 
-     - name: Prepare FireRed assets (no ROM needed)
+      - name: Prepare FireRed assets (no ROM needed)
         run: |
           python3 tools/dualscreen/prepare_android.py --jobs 4
 
