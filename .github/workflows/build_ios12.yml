@@ -180,11 +180,16 @@ jobs:
                       end = min(off, len(data))
                       emit_bytes(pos, end)
                       pos = end
-                  if pos < off:
-                      print(f".zero {off - pos}")
-                      pos = off
+              if pos < off:
+                  print(f".zero {off - pos}")
+                  pos = off
+              if off % 4 == 0:
+                  print(".p2align 2")
+              elif off % 2 == 0:
+                  print(".p2align 1")
               print(f".globl _{name}")
               print(f"_{name}:")
+
 
           if pos < len(data):
               emit_bytes(pos, len(data))
